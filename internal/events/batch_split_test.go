@@ -188,6 +188,42 @@ func TestPerEventLeaseTTLHonoredAcrossAllFourSites(t *testing.T) {
 	if ev1After2.LeaseExpiresAt != wantExp5 {
 		t.Fatalf("expected post-debounce renewal exp=%s, got %s", wantExp5, ev1After2.LeaseExpiresAt)
 	}
+
+	// Site 6: Short custom lease_ttl (< 15s) must scale debounce to evTTL/4 so active renewal never starves before expiry.
+	shortNow := now.Add(10 * time.Minute)
+	shortEv, _, err := Enqueue(vaultDir, Event{
+		Source:   "connector:gmail",
+		ScopeKey: "watch:short-ttl",
+		DedupKey: "short-ttl-1",
+		Skill:    "inbox-triage",
+		Title:    "Short TTL event",
+		Prompt:   "Triage short TTL",
+		Metadata: map[string]string{"lease_ttl": "8s"},
+	}, shortNow)
+	if err != nil {
+		t.Fatalf("Enqueue short TTL: %v", err)
+	}
+	shortBatches, _, err := LeaseNextBatches(vaultDir, shortNow, 15*time.Minute)
+	if err != nil || len(shortBatches) != 1 {
+		t.Fatalf("LeaseNextBatches short TTL: len=%d err=%v", len(shortBatches), err)
+	}
+	convShort := "33333333-3333-4333-8333-333333333333"
+	if _, matched, bErr := BindBatchByToken(vaultDir, shortBatches[0].SpawnToken, convShort, shortNow, 15*time.Minute); bErr != nil || !matched {
+		t.Fatalf("BindBatchByToken short TTL: matched=%v err=%v", matched, bErr)
+	}
+	// +3s exceeds evTTL/4 (2s) so renewal MUST write even though 3s < 15s default debounce.
+	tShortRenew := shortNow.Add(3 * time.Second)
+	if okShort, rErr := TryRenewLeaseByConversation(vaultDir, convShort, tShortRenew, 15*time.Minute); rErr != nil || !okShort {
+		t.Fatalf("TryRenewLeaseByConversation short TTL: ok=%v err=%v", okShort, rErr)
+	}
+	shortAfter, err := Inspect(vaultDir, shortEv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantShortExp := tShortRenew.Add(8 * time.Second).UTC().Format(time.RFC3339)
+	if shortAfter.LeaseExpiresAt != wantShortExp {
+		t.Fatalf("short lease_ttl=8s renewal starved: got exp=%s want %s", shortAfter.LeaseExpiresAt, wantShortExp)
+	}
 }
 
 func TestWatchTriagePriorityOverflowAndMixedCapIsolation(t *testing.T) {

@@ -139,7 +139,9 @@ func runHookCommandTimed(vaultDir, hookSub string) {
 		}
 		if outcome.NeedsSync {
 			tSync := time.Now()
-			webui.SyncMarkdownConsoleForHook(vaultDir, 1500*time.Millisecond)
+			if webui.SyncMarkdownConsoleForHook(vaultDir, 4*time.Second) {
+				span.Attr("sync_timed_out", "true")
+			}
 			span.MarkSince("console_sync_ms", tSync)
 		}
 		span.End(nil)

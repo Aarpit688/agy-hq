@@ -1886,10 +1886,17 @@ func TryRenewLeaseByConversation(vaultDir, convID string, now time.Time, leaseTT
 			if active[i].Status == StatusLeased && strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				evTTL := resolveEventLeaseTTL(active[i], leaseTTL)
 				newExp := now.Add(evTTL).UTC()
-				if curExp, pErr := time.Parse(time.RFC3339, strings.TrimSpace(active[i].LeaseExpiresAt)); pErr == nil && curExp.After(now) {
-					// Skip redundant fsync when existing lease is already fresh and does not need narrowing.
-					if delta := newExp.Sub(curExp); delta >= 0 && delta < minLeaseRenewInterval {
-						continue
+				debounce := minLeaseRenewInterval
+				if quarter := evTTL / 4; quarter < debounce {
+					debounce = quarter
+				}
+				if debounce > 0 {
+					if curExp, pErr := time.Parse(time.RFC3339, strings.TrimSpace(active[i].LeaseExpiresAt)); pErr == nil && curExp.After(now) {
+						// Skip redundant fsync when existing lease is already fresh and does not need narrowing.
+						// Note: UpdatedAt lags by at most debounce (<=15s), well inside the 2m ackGrace window.
+						if delta := newExp.Sub(curExp); delta >= 0 && delta < debounce {
+							continue
+						}
 					}
 				}
 				active[i].LeaseExpiresAt = newExp.Format(time.RFC3339)

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -432,27 +433,39 @@ func TestGateH2CPostTagVersionGuard(t *testing.T) {
 }
 
 // TestCIWorkflowAndTestHygieneContracts mechanically prevents recurring CI failure regressions:
-// 1) ci.yml must diff the full push/PR range (never single-commit HEAD~1 HEAD) and enforce HQ_REQUIRE_BROWSER_E2E.
-// 2) macos.yml must preserve full -race + TestCUJ coverage without using the starved macos-latest alias.
-// 3) cmd/hq/*_test.go must share sharedTestHQBinary(t) instead of running redundant per-test `go build`.
-// 4) internal/rsi/*_test.go must never mix hardcoded time.Date(...) fixtures with live-clock Evaluate(...).
+//  1. ci.yml must never single-commit diff (HEAD~1/HEAD^), never cancel main runs, and must enforce HQ_REQUIRE_BROWSER_E2E=1.
+//  2. macos.yml must preserve full -race + TestCUJ + HQ_REQUIRE_BROWSER_E2E=1 coverage, isolate schedule concurrency,
+//     avoid top-of-hour (:00) cron thundering herd, and avoid the starved macos-latest / macos-26 runner aliases.
+//  3. cmd/hq/*_test.go must share sharedTestHQBinary(t) instead of running redundant per-test `go build`.
+//  4. internal/rsi and internal/webui test functions must never mix hardcoded time.Date(202x) with live-clock Evaluate/handlers.
 func TestCIWorkflowAndTestHygieneContracts(t *testing.T) {
 	root := resolveRepoRoot(t)
+
+	reBrowserE2E := regexp.MustCompile(`(?m)HQ_REQUIRE_BROWSER_E2E:\s*["']?1["']?\b`)
+	reSingleCommitDiff := regexp.MustCompile(`git\s+diff[^\n]*(?:HEAD~1|HEAD\^)`)
+	reCancelMainUncond := regexp.MustCompile(`(?m)^\s*cancel-in-progress:\s*true\s*$`)
+	reTopOfHourCron := regexp.MustCompile(`(?m)cron:\s*["']0\s`)
+	reRunsOnLine := regexp.MustCompile(`(?m)^\s*runs-on:\s*(.+)$`)
+	reHardcodedDate := regexp.MustCompile(`time\.Date\(202[0-9],\s*\d+,\s*\d+`)
+	reTestFuncSplit := regexp.MustCompile(`(?m)^func (Test\w+)\(`)
 
 	ciBytes, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatalf("read .github/workflows/ci.yml: %v", err)
 	}
 	ciText := string(ciBytes)
-	if strings.Contains(ciText, "git diff --name-only HEAD~1 HEAD") {
-		t.Fatalf("ci.yml regressed to single-commit HEAD~1 HEAD diff; multi-commit pushes/PRs can silently skip tests")
+	if reSingleCommitDiff.MatchString(ciText) {
+		t.Fatalf("ci.yml regressed to single-commit HEAD~1/HEAD^ diff; multi-commit pushes/PRs can silently skip tests")
 	}
-	if !strings.Contains(ciText, "HQ_REQUIRE_BROWSER_E2E") {
-		t.Fatalf("ci.yml must enforce HQ_REQUIRE_BROWSER_E2E so headless Chrome E2E cannot silently skip")
+	if reCancelMainUncond.MatchString(ciText) {
+		t.Fatalf("ci.yml sets unconditional cancel-in-progress: true; main runs must never be cancelled by follow-up commits")
 	}
-	for _, required := range []string{"go test -race -count=1", `^TestCUJ`, "darwin/arm64"} {
+	if !reBrowserE2E.MatchString(ciText) {
+		t.Fatalf("ci.yml must set HQ_REQUIRE_BROWSER_E2E: \"1\" so headless Chrome E2E cannot silently skip")
+	}
+	for _, required := range []string{"go test -race -count=1", `^TestCUJ`, "darwin/arm64", "refs/heads/main"} {
 		if !strings.Contains(ciText, required) {
-			t.Fatalf("ci.yml missing required coverage token %q", required)
+			t.Fatalf("ci.yml missing required coverage/guard token %q", required)
 		}
 	}
 
@@ -461,11 +474,24 @@ func TestCIWorkflowAndTestHygieneContracts(t *testing.T) {
 		t.Fatalf("read .github/workflows/macos.yml: %v", err)
 	}
 	macText := string(macBytes)
-	if strings.Contains(macText, "runs-on: macos-latest") {
-		t.Fatalf("macos.yml regressed to runs-on: macos-latest (starved macos-26-arm64 pool); pin an explicit ARM64 pool such as macos-15")
+	runsOnMatches := reRunsOnLine.FindAllStringSubmatch(macText, -1)
+	if len(runsOnMatches) == 0 {
+		t.Fatalf("macos.yml missing runs-on declaration")
 	}
-	if strings.Contains(macText, `cron: "0 `) {
+	for _, m := range runsOnMatches {
+		val := strings.TrimSpace(m[1])
+		if strings.Contains(val, "macos-latest") || strings.Contains(val, "macos-26") {
+			t.Fatalf("macos.yml uses starved runner label %q; pin an explicit stable ARM64 pool such as macos-15", val)
+		}
+	}
+	if reTopOfHourCron.MatchString(macText) {
 		t.Fatalf("macos.yml schedule uses congested top-of-hour (:00) cron; pick a non-zero off-peak minute to avoid GitHub Actions cron thundering herd")
+	}
+	if !reBrowserE2E.MatchString(macText) {
+		t.Fatalf("macos.yml must set HQ_REQUIRE_BROWSER_E2E: \"1\" so macOS Chrome E2E cannot silently skip")
+	}
+	if !strings.Contains(macText, "github.event_name") {
+		t.Fatalf("macos.yml concurrency group must include github.event_name so scheduled runs and main pushes never cancel each other")
 	}
 	for _, required := range []string{"go test -race -count=1", `^TestCUJ`, "push:", "pull_request:", "schedule:"} {
 		if !strings.Contains(macText, required) {
@@ -490,39 +516,49 @@ func TestCIWorkflowAndTestHygieneContracts(t *testing.T) {
 		}
 	}
 
-	rsiTests, err := filepath.Glob(filepath.Join(root, "internal", "rsi", "*_test.go"))
-	if err != nil {
-		t.Fatalf("glob internal/rsi/*_test.go: %v", err)
-	}
-	for _, p := range rsiTests {
-		raw, rErr := os.ReadFile(p)
-		if rErr != nil {
-			t.Fatalf("read %s: %v", p, rErr)
+	checkFuncLevelDateGuard := func(dir string, liveCallTokens []string, exemptFuncs map[string]bool) {
+		files, gErr := filepath.Glob(filepath.Join(root, dir, "*_test.go"))
+		if gErr != nil {
+			t.Fatalf("glob %s/*_test.go: %v", dir, gErr)
 		}
-		txt := string(raw)
-		if strings.Contains(txt, "time.Date(202") && strings.Contains(txt, "Evaluate(") {
-			t.Fatalf("%s mixes hardcoded time.Date(...) with live-clock Evaluate(...); use EvaluateAt(..., now) or relative time.Now() to prevent calendar time-bombs", filepath.Base(p))
+		for _, p := range files {
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				t.Fatalf("read %s: %v", p, rErr)
+			}
+			txt := string(raw)
+			locs := reTestFuncSplit.FindAllStringSubmatchIndex(txt, -1)
+			for i, loc := range locs {
+				fnName := txt[loc[2]:loc[3]]
+				if exemptFuncs[fnName] {
+					continue
+				}
+				end := len(txt)
+				if i+1 < len(locs) {
+					end = locs[i+1][0]
+				}
+				body := txt[loc[0]:end]
+				if !reHardcodedDate.MatchString(body) {
+					continue
+				}
+				for _, tok := range liveCallTokens {
+					if strings.Contains(body, tok) {
+						t.Fatalf("%s::%s mixes hardcoded time.Date(202x) with live-clock %s; inject a deterministic clock or seed relative to time.Now().UTC()", filepath.Base(p), fnName, tok)
+					}
+				}
+			}
 		}
 	}
 
-	webuiTests, err := filepath.Glob(filepath.Join(root, "internal", "webui", "*_test.go"))
-	if err != nil {
-		t.Fatalf("glob internal/webui/*_test.go: %v", err)
-	}
-	for _, p := range webuiTests {
-		base := filepath.Base(p)
-		if base == "pipeline_health_http_test.go" || base == "webui_test.go" {
-			// pipeline_health_http_test.go injects fake clock watchPollNow; webui_test.go only uses time.Date in pure FormatQuietHours unit test.
-			continue
-		}
-		raw, rErr := os.ReadFile(p)
-		if rErr != nil {
-			t.Fatalf("read %s: %v", p, rErr)
-		}
-		txt := string(raw)
-		usesLiveHandler := strings.Contains(txt, "NewHandler(") || strings.Contains(txt, "loadState(") || strings.Contains(txt, "newConsoleMux(") || strings.Contains(txt, "handlePreparedStartTask(")
-		if strings.Contains(txt, "time.Date(202") && usesLiveHandler {
-			t.Fatalf("%s mixes hardcoded time.Date(...) with live-clock webui handler/loadState; seed relative to time.Now().UTC() so fixtures cannot expire after 72h", base)
-		}
-	}
+	checkFuncLevelDateGuard(filepath.Join("internal", "rsi"), []string{"Evaluate("}, nil)
+	checkFuncLevelDateGuard(
+		filepath.Join("internal", "webui"),
+		[]string{"NewHandler(", "loadState(", "newConsoleMux(", "handlePreparedStartTask("},
+		map[string]bool{
+			// Injects fake clock `watchPollNow = func() time.Time { return curNow }`.
+			"TestWatchPollEndpointCSRFSingleflightRateLimitAndOptions": true,
+			// Only passes `wedMorning` to pure `ActiveSpaces(vaultDir, wedMorning)`; outbox fixtures use `time.Now()`.
+			"TestSpacesScheduleIdeasAndPIIBadge": true,
+		},
+	)
 }

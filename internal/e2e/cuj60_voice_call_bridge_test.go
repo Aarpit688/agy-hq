@@ -221,32 +221,45 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 		t.Fatalf("unexpected approve output: %s (err=%v)", approveOut, err)
 	}
 	t.Cleanup(func() {
-		// Kill the detached Setsid process group and wait until exit before t.TempDir() RemoveAll runs.
+		// Kill the entire detached Setsid process group (not just the leader) and wait until
+		// every member exits before t.TempDir() RemoveAll runs.
+		groupAlive := func() bool {
+			return syscall.Kill(-started.WorkerPID, 0) == nil || syscall.Kill(started.WorkerPID, 0) == nil
+		}
 		_ = syscall.Kill(-started.WorkerPID, syscall.SIGTERM)
 		_ = syscall.Kill(started.WorkerPID, syscall.SIGTERM)
 		deadline := time.Now().Add(1500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if err := syscall.Kill(started.WorkerPID, 0); err != nil {
-				return
-			}
+		for time.Now().Before(deadline) && groupAlive() {
 			time.Sleep(15 * time.Millisecond)
 		}
-		_ = syscall.Kill(-started.WorkerPID, syscall.SIGKILL)
-		_ = syscall.Kill(started.WorkerPID, syscall.SIGKILL)
-		killDeadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(killDeadline) {
-			if err := syscall.Kill(started.WorkerPID, 0); err != nil {
-				return
+		if groupAlive() {
+			_ = syscall.Kill(-started.WorkerPID, syscall.SIGKILL)
+			_ = syscall.Kill(started.WorkerPID, syscall.SIGKILL)
+			killDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(killDeadline) && groupAlive() {
+				time.Sleep(15 * time.Millisecond)
 			}
-			time.Sleep(15 * time.Millisecond)
 		}
 	})
 
-	// Wait briefly for initial mock Gemini Live turns & scrubbed transcript to flush.
-	time.Sleep(150 * time.Millisecond)
-
-	// Verify status, Listen-In toggle, owner steering, and Desktop takeover over <call-id>.sock.
-	statusOut := mustRunV3(t, env, "call", "status", "--call="+started.CallID, "--json")
+	// Poll deterministically until the detached worker socket and initial scrubbed transcript are ready
+	// instead of relying on a fixed sleep that can race under macOS/CI load.
+	var statusOut string
+	readyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		out, sErr := env.run("", "call", "status", "--call="+started.CallID, "--json")
+		if sErr == nil && strings.Contains(out, started.CallID) {
+			rawTr, tErr := os.ReadFile(filepath.Join(env.vaultDir, "memory", "voice", "calls", started.CallID, "transcript.jsonl"))
+			if tErr == nil && strings.Contains(string(rawTr), "[REDACTED_SSN]") {
+				statusOut = out
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if statusOut == "" {
+		statusOut = mustRunV3(t, env, "call", "status", "--call="+started.CallID, "--json")
+	}
 	if !strings.Contains(statusOut, started.CallID) {
 		t.Fatalf("unexpected call status output: %s", statusOut)
 	}

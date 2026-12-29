@@ -723,3 +723,57 @@ func TestUntaintedInteractiveSubagentOwnedRepoForgeGit(t *testing.T) {
 		t.Fatalf("expected [Auto] git -C push on owned repo to stay gated by forge_git, got %+v", dec)
 	}
 }
+
+func TestDefaultRulesCompiledAndModeOverrideRequiresCommands(t *testing.T) {
+	defaults := approvals.DefaultRules()
+	if len(defaults) == 0 {
+		t.Fatalf("expected non-empty DefaultRules()")
+	}
+	for _, r := range defaults {
+		if r.Mode != approvals.ModeNever && len(r.Commands) == 0 {
+			t.Fatalf("builtin rule %q has mode=%q with 0 commands", r.ID, r.Mode)
+		}
+		if err := approvals.ValidateRule(r, false); err != nil {
+			t.Fatalf("builtin rule %q failed ValidateRule: %v", r.ID, err)
+		}
+	}
+
+	// A trusted pack defines a disabled (`mode: never`) custom rule with no commands; Vault config
+	// overriding it to `mode: always` without commands MUST still be rejected by schema validation
+	// in mergeRuleIntoSlice (never silently accepted with 0 regexes).
+	vaultDir := t.TempDir()
+	packDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(packDir, "hq-extension.json"), []byte(`{
+  "schema_version": 1,
+  "id": "empty-rule-pack",
+  "version": "1.0.0",
+  "components": {
+    "approval_rules": [
+      {
+        "id": "custom_empty",
+        "description": "Disabled placeholder rule",
+        "mode": "never"
+      }
+    ]
+  }
+}`), 0o644)
+	if _, err := extension.EnablePack(context.Background(), vaultDir, "empty-rule-pack", packDir, false); err != nil {
+		t.Fatalf("EnablePack: %v", err)
+	}
+	tb, err := extension.BuildTrustBundle(vaultDir, "pack:empty-rule-pack", packDir)
+	if err != nil {
+		t.Fatalf("BuildTrustBundle: %v", err)
+	}
+	rawTB, _ := json.Marshal(tb)
+	if err := extension.ApplyTrustBundle(vaultDir, rawTB); err != nil {
+		t.Fatalf("ApplyTrustBundle: %v", err)
+	}
+	cfgYAML := "approvals:\n  rules:\n    - id: custom_empty\n      mode: always\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = approvals.LoadPolicy(vaultDir)
+	if err == nil || !strings.Contains(err.Error(), "requires at least one regex in commands") {
+		t.Fatalf("expected overriding empty-command pack mode:never rule to mode:always to fail validation, got err=%v", err)
+	}
+}

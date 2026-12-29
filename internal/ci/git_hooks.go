@@ -133,22 +133,31 @@ func RunPrePush(rootDir string, skipTests bool) error {
 		return fmt.Errorf("go vet ./... failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}
 
-	// Cross-OS static compile parity check so darwin/linux build-tag regressions are caught locally before push.
+	// Cross-OS static compile + test type-check parity so darwin/linux build-tag regressions
+	// (including OS-specific *_test.go files) are caught locally before push.
 	crossOS, crossArch := "darwin", "arm64"
 	if runtime.GOOS == "darwin" {
 		crossOS, crossArch = "linux", "amd64"
 	}
+	crossEnv := append(append([]string(nil), baseEnv...), "CGO_ENABLED=0", "GOOS="+crossOS, "GOARCH="+crossArch)
+	crossVetCmd := exec.Command("go", "vet", "./...")
+	crossVetCmd.Dir = rootDir
+	crossVetCmd.Env = crossEnv
+	if out, err := crossVetCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("cross-OS go vet (%s/%s) failed: %v\n%s", crossOS, crossArch, err, strings.TrimSpace(string(out)))
+	}
 	crossOut, tmpErr := os.CreateTemp("", "hq-cross-check-*")
-	if tmpErr == nil {
-		crossPath := crossOut.Name()
-		_ = crossOut.Close()
-		defer os.Remove(crossPath)
-		crossCmd := exec.Command("go", "build", "-o", crossPath, "./cmd/hq")
-		crossCmd.Dir = rootDir
-		crossCmd.Env = append(append([]string(nil), baseEnv...), "CGO_ENABLED=0", "GOOS="+crossOS, "GOARCH="+crossArch)
-		if out, err := crossCmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("cross-OS build (%s/%s) failed: %v\n%s", crossOS, crossArch, err, strings.TrimSpace(string(out)))
-		}
+	if tmpErr != nil {
+		return fmt.Errorf("create temp file for cross-OS build (%s/%s): %w", crossOS, crossArch, tmpErr)
+	}
+	crossPath := crossOut.Name()
+	_ = crossOut.Close()
+	defer os.Remove(crossPath)
+	crossCmd := exec.Command("go", "build", "-o", crossPath, "./cmd/hq")
+	crossCmd.Dir = rootDir
+	crossCmd.Env = crossEnv
+	if out, err := crossCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("cross-OS build (%s/%s) failed: %v\n%s", crossOS, crossArch, err, strings.TrimSpace(string(out)))
 	}
 
 	// Match GitHub Actions CI split: unit/concurrency packages under `-race -count=1` + CUJ E2E `-count=1`.

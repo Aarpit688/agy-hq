@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   guard:
@@ -33,17 +33,18 @@ jobs:
       - name: Detect whether Go code, hooks, skills, or CI config changed
         id: changes
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "Always running full test & cross-build matrix on main or workflow_dispatch."
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           DIFF_RANGE=""
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ] && git cat-file -e "${{ github.event.pull_request.base.sha }}^{commit}" 2>/dev/null; then
             DIFF_RANGE="${{ github.event.pull_request.base.sha }}...HEAD"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
-            DIFF_RANGE="${{ github.event.before }}..HEAD"
+          elif BASE_SHA="$(git merge-base origin/main HEAD 2>/dev/null)" && [ -n "$BASE_SHA" ]; then
+            DIFF_RANGE="${BASE_SHA}..HEAD"
           else
-            echo "Base commit unavailable (initial/force push); running full test & cross-build matrix."
+            echo "Base commit unavailable; running full test & cross-build matrix."
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -91,7 +92,7 @@ jobs:
     needs: guard
     if: needs.guard.outputs.code_changed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

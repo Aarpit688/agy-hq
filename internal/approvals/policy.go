@@ -243,7 +243,9 @@ func initDefaultRules() []Rule {
 		},
 	}
 	for i := range rules {
-		_ = rules[i].compile()
+		if err := rules[i].compile(); err != nil {
+			panic(fmt.Sprintf("approvals: invalid built-in rule %q: %v", rules[i].ID, err))
+		}
 	}
 	return rules
 }
@@ -335,9 +337,9 @@ func (r *Rule) compile() error {
 	return nil
 }
 
-// ValidateRule checks schema & regex validity for a single Rule.
-// allowEmptyCommands permits user config overrides that only change `mode:` on a built-in rule ID.
-func ValidateRule(r Rule, allowEmptyCommands bool) error {
+// validateRuleSchema checks rule ID, mode, target_resolver, and non-never command presence
+// without recompiling regexes (used by both ValidateRule and mergeRuleIntoSlice).
+func validateRuleSchema(r Rule, allowEmptyCommands bool) error {
 	id := strings.TrimSpace(r.ID)
 	if !reValidRuleID.MatchString(id) {
 		return fmt.Errorf("invalid approval rule id %q (expected lowercase alphanumeric, '-' or '_')", r.ID)
@@ -350,6 +352,15 @@ func ValidateRule(r Rule, allowEmptyCommands bool) error {
 	}
 	if !allowEmptyCommands && len(r.Commands) == 0 && strings.ToLower(strings.TrimSpace(r.Mode)) != ModeNever {
 		return fmt.Errorf("rule %q requires at least one regex in commands", id)
+	}
+	return nil
+}
+
+// ValidateRule checks schema & regex validity for a single Rule.
+// allowEmptyCommands permits user config overrides that only change `mode:` on a built-in rule ID.
+func ValidateRule(r Rule, allowEmptyCommands bool) error {
+	if err := validateRuleSchema(r, allowEmptyCommands); err != nil {
+		return err
 	}
 	tmp := r
 	return tmp.compile()
@@ -597,19 +608,12 @@ func mergeRuleIntoSlice(rules []Rule, incoming Rule, source string) ([]Rule, err
 		if len(incoming.AutoCategories) > 0 {
 			merged.AutoCategories = append([]string(nil), incoming.AutoCategories...)
 		}
+		if err := validateRuleSchema(merged, false); err != nil {
+			return nil, err
+		}
 		if commandsChanged || len(merged.compiled) != len(merged.Commands) {
-			if err := ValidateRule(merged, false); err != nil {
-				return nil, err
-			}
 			if err := merged.compile(); err != nil {
 				return nil, err
-			}
-		} else {
-			if !isValidMode(merged.Mode) {
-				return nil, fmt.Errorf("rule %q invalid mode %q (expected always, third_party_only, auto_only, or never)", merged.ID, merged.Mode)
-			}
-			if !isValidTargetResolver(merged.TargetResolver) {
-				return nil, fmt.Errorf("rule %q invalid target_resolver %q (expected github_pr or git_remote)", merged.ID, merged.TargetResolver)
 			}
 		}
 		rules[idx] = merged

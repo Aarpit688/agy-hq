@@ -32,8 +32,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-macos-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-macos-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   test-macos:
@@ -57,7 +57,9 @@ jobs:
           git config --global user.email "test@agy-hq.local"
           git config --global user.name "agy-hq CI"
 
-      - name: Run unit & concurrency tests with race detector
+      - name: Run unit & concurrency tests with race detector (including headless Chrome E2E)
+        env:
+          HQ_REQUIRE_BROWSER_E2E: "1"
         run: |
           go test -race -count=1 ./cmd/... $(go list ./internal/... | grep -v '/internal/e2e$')
 

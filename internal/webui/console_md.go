@@ -26,19 +26,21 @@ func SyncMarkdownConsole(vaultDir string) error {
 // SyncMarkdownConsoleForHook refreshes live Console/Radar state on hook hot paths
 // (SessionStart, PreToolUse, Stop). When `hq daemon` is active, it delegates asynchronously
 // (~1ms loopback POST /api/console-sync); otherwise it runs bounded in-process (synchronous in tests).
-func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) {
-	SyncMarkdownConsoleForHookWithOptions(vaultDir, timeout, false)
+// Returns true if the bounded in-process sync hit timeout before completing.
+func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) bool {
+	return SyncMarkdownConsoleForHookWithOptions(vaultDir, timeout, false)
 }
 
 // SyncMarkdownConsoleForHookWithOptions behaves like SyncMarkdownConsoleForHook and, when
 // wakeEvents is true, forwards `?wake_events=1` to the unsandboxed loopback daemon (RFC-0045 §3.4).
-func SyncMarkdownConsoleForHookWithOptions(vaultDir string, timeout time.Duration, wakeEvents bool) {
+// Returns true if the bounded in-process sync hit timeout before completing.
+func SyncMarkdownConsoleForHookWithOptions(vaultDir string, timeout time.Duration, wakeEvents bool) bool {
 	if !store.InGoTest() && RequestDaemonConsoleSyncWithOptions(vaultDir, wakeEvents) {
-		return
+		return false
 	}
 	if timeout <= 0 || store.InGoTest() {
 		_ = syncMarkdownConsoleWithTrigger(vaultDir, "hook_sync")
-		return
+		return false
 	}
 	done := make(chan struct{})
 	go func() {
@@ -49,7 +51,10 @@ func SyncMarkdownConsoleForHookWithOptions(vaultDir string, timeout time.Duratio
 	defer timer.Stop()
 	select {
 	case <-done:
+		return false
 	case <-timer.C:
+		metrics.Observe(vaultDir, "console.sync_timeout", float64(timeout.Milliseconds()), false, metrics.Attr("trigger", "hook_sync"))
+		return true
 	}
 }
 
